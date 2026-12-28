@@ -4,17 +4,8 @@ export PATH="$HOME/.local/bin:$PATH"
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 
 # 从 config.yaml 读取端口
-KB_PORT=$(.venv/bin/python3 -c "
-import yaml
-with open('config.yaml') as f:
-    cfg = yaml.safe_load(f)
-print(cfg.get('api', {}).get('port', 8766))
-" 2>/dev/null || python3 -c "
-import yaml
-with open('config.yaml') as f:
-    cfg = yaml.safe_load(f)
-print(cfg.get('api', {}).get('port', 8766))
-" 2>/dev/null || echo 8766)
+KB_ADDR=$(.venv/bin/python3 -c 'from config import get_config; c=get_config(); print(c.api_host, c.api_port)') || exit 1
+read -r KB_HOST KB_PORT <<< "$KB_ADDR"
 
 case "${1:-help}" in
   start)
@@ -27,7 +18,7 @@ case "${1:-help}" in
         sleep 1
       fi
     fi
-    nohup .venv/bin/uvicorn server.api:app --host 0.0.0.0 --port $KB_PORT > /tmp/kb-rag.log 2>&1 &
+    nohup .venv/bin/uvicorn server.api:app --host "$KB_HOST" --port "$KB_PORT" > /tmp/kb-rag.log 2>&1 &
     PID=$!
     echo "$PID" > /tmp/kb-rag.pid
     for i in $(seq 1 15); do
@@ -61,7 +52,11 @@ case "${1:-help}" in
     ;;
   test)
     echo "🧪 运行测试..."
-    .venv/bin/python3 -m pytest tests/ -v 2>/dev/null || .venv/bin/python3 tests/test_core.py
+    if .venv/bin/python3 -c "import pytest" >/dev/null 2>&1; then
+      .venv/bin/python3 -m pytest tests/ -v
+    else
+      .venv/bin/python3 tests/test_core.py && .venv/bin/python3 tests/test_maintenance.py
+    fi
     ;;
   update)
     echo "🔄 拉取最新代码..."

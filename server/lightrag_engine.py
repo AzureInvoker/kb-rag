@@ -8,7 +8,9 @@ LightRAG 知识图谱引擎 — DeepSeek/Ollama 双模式封装
 嵌入统一使用 sentence-transformers（CPU 即可）。
 """
 
+import asyncio
 import os
+import threading
 import logging
 from pathlib import Path
 from typing import Optional, Union
@@ -146,6 +148,38 @@ class LightRAGEngine:
         self._ready = False
         self._error = None
         self._storages_initialized = False
+        self._loop = None
+        self._loop_lock = threading.Lock()
+        self._mutation_lock = asyncio.Lock()
+        self._dirty = False
+
+    def _dirty_path(self) -> Path:
+        path = Path(self.cfg.lightrag_working_dir)
+        if not path.is_absolute():
+            path = Path(__file__).parent.parent / path
+        return path / ".kb_graph_dirty"
+
+    def _mark_dirty(self, message: str) -> None:
+        self._dirty = True
+        self._error = "Graph index out of sync; rebuild before querying: " + message
+        try:
+            path = self._dirty_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Graph needs rebuild.\n", encoding="utf-8")
+        except OSError:
+            logger.exception("Could not persist graph dirty marker")
+        logger.error("%s", self._error)
+
+    def _submit(self, coro):
+        with self._loop_lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(target=self._loop.run_forever, daemon=True,
+                                 name="kb-lightrag-loop").start()
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    async def _await_graph(self, coro):
+        return await asyncio.wrap_future(self._submit(coro))
 
     def _lazy_init(self):
         if self._rag is not None:
@@ -233,12 +267,21 @@ class LightRAGEngine:
         return self._error
 
     def is_available(self) -> bool:
-        if not self.cfg.lightrag_enabled:
+        if not self.cfg.lightrag_enabled or self._dirty or self._dirty_path().exists():
             return False
-        self._lazy_init()
-        return self._ready
+        return self._rag is None or self._ready
 
     async def async_insert(self, texts: list[str], ids: list[str] = None) -> dict:
+        return await self._await_graph(self._insert_on_loop(texts, ids))
+
+    async def _insert_on_loop(self, texts: list[str], ids: list[str] = None) -> dict:
+        async with self._mutation_lock:
+            result = await self._insert_unlocked(texts, ids)
+            if self.cfg.lightrag_enabled and not result.get("ok"):
+                self._mark_dirty(result.get("message", "Graph insert failed"))
+            return result
+
+    async def _insert_unlocked(self, texts: list[str], ids: list[str] = None) -> dict:
         """异步插入（从 async MCP handler 中直接 await）"""
         if not self.is_available():
             return {"ok": False, "message": self._error or "LightRAG 不可用"}
@@ -256,6 +299,7 @@ class LightRAGEngine:
         filter_texts = [p[0] for p in valid_pairs]
         filter_ids = [p[1] for p in valid_pairs] if ids else None
 
+        self._lazy_init()
         await self._ensure_storages_async()
         if not self._ready:
             return {"ok": False, "message": self._error or "存储初始化失败"}
@@ -267,47 +311,60 @@ class LightRAGEngine:
             return {"ok": False, "message": str(e)}
 
     def insert(self, texts: list[str], ids: list[str] = None) -> dict:
-        if not self.is_available():
-            return {"ok": False, "message": self._error or "LightRAG 不可用"}
-        valid_pairs = []
-        for idx, t in enumerate(texts):
-            clean_t = (t or "").strip()
-            if len(clean_t) >= 15:
-                item_id = ids[idx] if ids and idx < len(ids) else None
-                valid_pairs.append((clean_t, item_id))
+        return self._submit(self._insert_on_loop(texts, ids)).result()
 
-        if not valid_pairs:
-            return {"ok": True, "message": "文本过短或为空，跳过图谱抽取", "track_id": None}
+    async def _sync_change_on_loop(self, removed_ids, items) -> dict:
+        """Synchronize after a vector write; fail closed if reconciliation fails."""
+        async with self._mutation_lock:
+            if not removed_ids and not items:
+                return {"ok": True, "skipped": True}
+            if not self.cfg.lightrag_enabled:
+                if self._dirty_path().parent.exists():
+                    self._mark_dirty("Knowledge changed while graph indexing was disabled")
+                return {"ok": True, "skipped": True, "message": "Graph disabled"}
+            if not self.is_available():
+                self._mark_dirty(self._error or "Graph unavailable during knowledge mutation")
+                return {"ok": False, "message": self._error}
+            self._lazy_init()
+            await self._ensure_storages_async()
+            try:
+                if not self._ready:
+                    raise RuntimeError(self._error or "Graph initialization failed")
+                for doc_id in dict.fromkeys(removed_ids):
+                    result = await self._rag.adelete_by_doc_id(doc_id)
+                    if getattr(result, "status", None) not in ("success", "not_found"):
+                        raise RuntimeError(f"Graph delete failed for {doc_id}")
+                if items:
+                    result = await self._insert_unlocked(
+                        [item.get_lightrag_text() for item in items], [item.id for item in items])
+                    if not result.get("ok"):
+                        raise RuntimeError(result.get("message") or "Graph insert failed")
+                return {"ok": True}
+            except Exception as exc:
+                self._mark_dirty(str(exc))
+                return {"ok": False, "message": self._error}
 
-        filter_texts = [p[0] for p in valid_pairs]
-        filter_ids = [p[1] for p in valid_pairs] if ids else None
-        try:
-            import asyncio
+    async def async_sync_change(self, removed_ids, items) -> dict:
+        return await self._await_graph(self._sync_change_on_loop(removed_ids, items))
 
-            async def _do_insert():
-                return await self._rag.insert(filter_texts, ids=filter_ids)
-
-            track_id = asyncio.run(_do_insert())
-            return {"ok": True, "message": f"成功插入 {len(filter_texts)} 条", "track_id": track_id}
-        except Exception as e:
-            logger.error(f"LightRAG insert 失败: {e}")
-            return {"ok": False, "message": str(e)}
+    def sync_change(self, removed_ids, items) -> dict:
+        return self._submit(self._sync_change_on_loop(removed_ids, items)).result()
 
     def search(self, query: str, n_results: int = 5) -> dict:
-        """同步搜索（从非异步上下文调用：迁移脚本、CLI 等）"""
-        if not self.is_available():
-            return {"ok": False, "message": self._error or "LightRAG 不可用", "entities": [], "relationships": [], "chunks": []}
-        try:
-            import asyncio
-            return asyncio.run(self.async_search(query, n_results))
-        except Exception as e:
-            logger.error(f"LightRAG search 失败: {e}")
-            return {"ok": False, "message": str(e), "entities": [], "relationships": [], "chunks": []}
+        return self._submit(self._search_on_loop(query, n_results)).result()
 
     async def async_search(self, query: str, n_results: int = 5) -> dict:
+        return await self._await_graph(self._search_on_loop(query, n_results))
+
+    async def _search_on_loop(self, query: str, n_results: int = 5) -> dict:
+        async with self._mutation_lock:
+            return await self._search_unlocked(query, n_results)
+
+    async def _search_unlocked(self, query: str, n_results: int = 5) -> dict:
         """异步搜索（从 async MCP handler 中直接 await）"""
         if not self.is_available():
             return {"ok": False, "message": self._error or "LightRAG 不可用", "entities": [], "relationships": [], "chunks": []}
+        self._lazy_init()
         await self._ensure_storages_async()
         if not self._ready:
             return {"ok": False, "message": self._error or "存储初始化失败", "entities": [], "relationships": [], "chunks": []}
@@ -359,52 +416,29 @@ class LightRAGEngine:
             return {"ok": False, "message": str(e), "entities": [], "relationships": [], "chunks": []}
 
     def get_status(self) -> dict:
-        if not self.cfg.lightrag_enabled:
-            return {"enabled": False, "ready": False, "message": "未启用"}
-        self._lazy_init()
-        if not self._ready:
-            return {"enabled": True, "ready": False, "message": self._error or "初始化失败"}
-        try:
-            import asyncio
+        return self._submit(self._status_on_loop()).result()
 
-            async def _fetch_status():
-                try:
-                    status = await self._rag.get_processing_status()
-                    graph = await self._rag.get_knowledge_graph("*", max_nodes=self.cfg.lightrag_max_graph_nodes)
-                    return status, graph
-                except Exception as e:
-                    return None, {"error": str(e)}
+    async def async_get_status(self) -> dict:
+        return await self._await_graph(self._status_on_loop())
 
-            # 如果有运行中的事件循环，用它跑；否则创建新循环
+    async def _status_on_loop(self) -> dict:
+        async with self._mutation_lock:
+            if not self.is_available():
+                return {"enabled": self.cfg.lightrag_enabled, "ready": False,
+                        "message": self._error or ("Graph requires rebuild" if self._dirty_path().exists()
+                                                   else "Graph disabled")}
+            self._lazy_init()
+            await self._ensure_storages_async()
+            if not self._ready:
+                return {"enabled": True, "ready": False, "message": self._error}
             try:
-                loop = asyncio.get_running_loop()
-                if loop.is_running():
-                    future = asyncio.run_coroutine_threadsafe(_fetch_status(), loop)
-                    status_info, graph = future.result(timeout=15)
-                else:
-                    status_info, graph = asyncio.run(_fetch_status())
-            except RuntimeError:
-                # 没有运行中的事件循环
-                status_info, graph = asyncio.run(_fetch_status())
-
-            node_count = 0
-            if graph:
-                try:
-                    kg_nodes = getattr(graph, "nodes", None) or (graph.get("nodes") if isinstance(graph, dict) else [])
-                    node_count = len(kg_nodes) if kg_nodes else 0
-                except Exception:
-                    pass
-            return {
-                "enabled": True,
-                "ready": True,
-                "provider": self.cfg.llm_provider,
-                "model": self.cfg.llm_model,
-                "node_count": node_count,
-                "processing_status": status_info,
-            }
-        except Exception as e:
-            # 降级：至少返回启用/就绪信息
-            return {"enabled": True, "ready": True, "message": str(e)}
+                status = await self._rag.get_processing_status()
+                graph = await self._rag.get_knowledge_graph("*", max_nodes=self.cfg.lightrag_max_graph_nodes)
+                nodes = getattr(graph, "nodes", None) or (graph.get("nodes", []) if isinstance(graph, dict) else [])
+                return {"enabled": True, "ready": True, "provider": self.cfg.llm_provider,
+                        "model": self.cfg.llm_model, "node_count": len(nodes), "processing_status": status}
+            except Exception as exc:
+                return {"enabled": True, "ready": False, "message": str(exc)}
 
     async def _resolve_graph_label(self, query: str) -> Optional[str]:
         """将用户输入解析为图谱中的真实实体 ID。
@@ -433,7 +467,14 @@ class LightRAGEngine:
             logger.warning(f"resolve graph label 失败，回落原始 query: {e}")
         return q
 
-    async def async_get_graph_data(
+    async def async_get_graph_data(self, max_nodes: Optional[int] = None, query: Optional[str] = None) -> dict:
+        return await self._await_graph(self._graph_data_on_loop(max_nodes, query))
+
+    async def _graph_data_on_loop(self, max_nodes, query) -> dict:
+        async with self._mutation_lock:
+            return await self._graph_data_unlocked(max_nodes, query)
+
+    async def _graph_data_unlocked(
         self,
         max_nodes: Optional[int] = None,
         query: Optional[str] = None,
@@ -441,6 +482,7 @@ class LightRAGEngine:
         """按关键词获取图谱子图（默认不全量 *），供前端可视化"""
         if not self.is_available():
             return {"ok": False, "message": self._error or "LightRAG 不可用", "nodes": [], "edges": []}
+        self._lazy_init()
         await self._ensure_storages_async()
         if not self._ready:
             return {"ok": False, "message": self._error or "存储初始化失败", "nodes": [], "edges": []}

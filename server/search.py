@@ -29,13 +29,13 @@ class SearchRouter:
     def search(self, query: str, n_results: int = 5,
                doc_type: str = None, mode: str = "auto") -> dict:
         """同步检索入口（CLI/脚本用）"""
-        if mode == "chroma":
+        if mode == "chroma" or doc_type:
             return self._chroma_only(query, n_results, doc_type)
         if mode == "graph":
             return self._graph_only(query, n_results)
 
         chroma_results = self.vec.search(query, n_results, doc_type=doc_type)
-        graph_result = self.lr.search(query, n_results) if self.lr.is_available() else {"ok": False}
+        graph_result = self.lr.search(query, n_results) if not doc_type and self.lr.is_available() else {"ok": False}
         return self._merge_results(chroma_results, graph_result)
 
     # ── 异步入口（MCP/FastAPI handler 用） ──
@@ -43,13 +43,13 @@ class SearchRouter:
     async def async_search(self, query: str, n_results: int = 5,
                            doc_type: str = None, mode: str = "auto") -> dict:
         """异步检索入口（MCP/FastAPI handler 用）"""
-        if mode == "chroma":
+        if mode == "chroma" or doc_type:
             return self._chroma_only(query, n_results, doc_type)
         if mode == "graph":
             return await self._async_graph_only(query, n_results)
 
         chroma_results = self.vec.search(query, n_results, doc_type=doc_type)
-        graph_result = await self.lr.async_search(query, n_results) if self.lr.is_available() else {"ok": False}
+        graph_result = await self.lr.async_search(query, n_results) if not doc_type and self.lr.is_available() else {"ok": False}
         return self._merge_results(chroma_results, graph_result)
 
     # ── 私有方法 ──

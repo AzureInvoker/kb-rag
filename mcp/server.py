@@ -22,13 +22,15 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "server"))
 
 from server.mcp_handler import TOOLS, handle_tool
-from server.engine import get_engine
-from server.config import get_config
+from server.engine import get_engine, VectorEngine
+from config import get_config
 from server.lightrag_engine import LightRAGEngine
 
 engine = get_engine()
 cfg = get_config()
 lightrag_engine = LightRAGEngine(cfg)
+mem_engine = VectorEngine(chroma_dir=cfg.memory_chroma_dir, embed_model=cfg.memory_embed_model,
+                          collection_name=cfg.memory_collection_name, enable_chunking=False, enable_rerank=False)
 
 
 # ── MCP 协议 ──
@@ -100,7 +102,7 @@ def main():
             # 统一参数格式（兼容部分客户端误传 list）
             if isinstance(args, list) and len(args) == 1 and isinstance(args[0], dict):
                 args = args[0]
-            result = handle_tool(name, args, engine, lightrag_engine)
+            result = handle_tool(name, args, engine, lightrag_engine, mem_engine)
             send_json({"jsonrpc": "2.0", "id": msg_id, "result": result})
         elif method == "ping":
             send_json({"jsonrpc": "2.0", "id": msg_id, "result": {}})

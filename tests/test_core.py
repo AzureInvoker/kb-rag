@@ -181,7 +181,7 @@ def test_config_defaults():
     from config import Config
     cfg = Config()
 
-    assert cfg.api_host == "0.0.0.0"
+    assert cfg.api_host == "127.0.0.1"
     assert cfg.api_port == 8766
     assert cfg.collection_name == "knowledge_items"
     assert cfg.lightrag_enabled == False

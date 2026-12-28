@@ -70,7 +70,7 @@ def normalize_doc_type(raw: Any, *, strict: bool = False) -> str:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return "doc"
     key = str(raw).strip().lower()
-    if key in DOC_TYPES:
+    if key in DOC_TYPES or key == "brain_memory":
         return key
     alias = DOC_TYPE_ALIASES.get(key) or DOC_TYPE_ALIASES.get(str(raw).strip())
     if alias:

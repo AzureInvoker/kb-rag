@@ -7,7 +7,8 @@ sys.path.insert(0, ".")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("backfill")
 
-from server.config import get_config
+from config import get_config
+from server.graph_sync import graph_item
 from server.engine import get_engine
 from server.lightrag_engine import LightRAGEngine
 
@@ -21,7 +22,8 @@ async def main():
         logger.error("LightRAG 未启用或初始化失败")
         return
 
-    all_data = engine.get_all_texts()
+    all_data = [item for row in engine._parent_documents(include_retired=False)
+                if (item := graph_item(row))]
     if not all_data:
         logger.info("没有需要回填的数据")
         return
@@ -31,9 +33,8 @@ async def main():
     texts = []
     ids = []
     for item in all_data:
-        body = (item.get("text") or "").strip() or item.get("title", "")
-        texts.append(body)
-        ids.append(item["id"])
+        texts.append(item.get_lightrag_text())
+        ids.append(item.id)
 
     batch_size = 10
     for i in range(0, len(texts), batch_size):
@@ -41,6 +42,8 @@ async def main():
         batch_ids = ids[i:i + batch_size]
         logger.info("回填第 %d-%d 条...", i + 1, i + len(batch_texts))
         result = await lightrag.async_insert(batch_texts, ids=batch_ids)
+        if not result.get("ok"):
+            raise RuntimeError(result.get("message", "Graph backfill failed"))
         logger.info("  结果: %s", result.get("message", "ok"))
         await asyncio.sleep(1)
 

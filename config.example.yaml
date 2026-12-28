@@ -7,7 +7,7 @@
 
 # API 服务
 api:
-  host: "0.0.0.0"
+  host: "127.0.0.1"  # Set KB_API_TOKEN before allowing remote clients.
   port: 8766
 
 # 向量引擎

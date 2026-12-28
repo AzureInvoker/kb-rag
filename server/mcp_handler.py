@@ -13,6 +13,7 @@ from datetime import datetime
 from collections import Counter
 
 from .models import KnowledgeItem
+from .graph_sync import sync_graph, graph_warning
 from .taxonomy import (
     DOC_TYPES,
     compute_next_verify_at,
@@ -56,6 +57,8 @@ def _make_item(args: dict) -> KnowledgeItem:
         raise ValueError("标题不能为空")
 
     doc_type = normalize_doc_type(_clean_text(args.get("doc_type", "doc")) or "doc")
+    if doc_type == "brain_memory":
+        raise ValueError("Use mb_remember to write brain_memory")
     content = _clean_text(args.get("content", ""))
 
     raw_meta = args.get("metadata", {})
@@ -267,7 +270,7 @@ def _recall_brain(engine, pathsig: str):
         # 合并：扁平字段有非空/非零值时覆盖嵌套
         bf = dict(brain_raw)  # 嵌套为基底
         for k, v in brain_flat.items():
-            if v is not None and v != "" and v != 0:
+            if v is not None and v != "":
                 bf[k] = v
 
         rec = {
@@ -629,6 +632,16 @@ TOOLS = [
 
 
 def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None) -> dict:
+    if name in {"kb_add", "kb_add_batch", "kb_update", "kb_delete", "kb_deprecate", "kb_reverify"}:
+        with engine._write_lock:
+            return _handle_tool(name, args, engine, lightrag_engine, mem_engine)
+    if name in {"mb_remember", "mb_avoid", "mb_prune"}:
+        with (mem_engine or engine)._write_lock:
+            return _handle_tool(name, args, engine, lightrag_engine, mem_engine)
+    return _handle_tool(name, args, engine, lightrag_engine, mem_engine)
+
+
+def _handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None) -> dict:
     """同步 MCP 工具处理函数"""
 
     # ── 引擎路由：brain_memory 走 mem_engine ──
@@ -731,14 +744,13 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
             engine.add(item)
         except ValueError as e:
             return {"content": [{"type": "text", "text": f"❌ {e}"}]}
-        if should_index_graph(item.doc_type) and lightrag_engine.is_available():
-            lightrag_engine.insert([item.get_lightrag_text()], ids=[item.id])
+        graph_sync = sync_graph(lightrag_engine, after=[item])
         return {
             "content": [{
                 "type": "text",
                 "text": (
                     f"✅ 条目已添加\n\n"
-                    f"{_format_item_table(item.to_dict())}"
+                    f"{_format_item_table(item.to_dict())}" + graph_warning(graph_sync) +
                     f"\n可用 kb_get 传入 ID `{item.id}` 查看详情"
                 ),
             }]
@@ -762,11 +774,7 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
                 added.append(item)
             except ValueError as e:
                 errors.append(f"第 {i+1} 条：{e}")
-        graph_items = [it for it in added if should_index_graph(it.doc_type)]
-        if graph_items and lightrag_engine.is_available():
-            texts = [it.get_lightrag_text() for it in graph_items]
-            ids = [it.id for it in graph_items]
-            lightrag_engine.insert(texts, ids=ids)
+        graph_sync = sync_graph(lightrag_engine, after=added)
         summary = f"✅ 成功添加 {len(added)} 条"
         if errors:
             summary += f"，{len(errors)} 条失败:\n" + "\n".join(errors)
@@ -797,46 +805,59 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
         if not fields:
             return {"content": [{"type": "text", "text": "❌ 请至少提供一个要更新的字段"}]}
         try:
+            before = engine.get_by_id(item_id)
             updated = engine.update(item_id, **fields)
         except ValueError as e:
             return {"content": [{"type": "text", "text": f"❌ {e}"}]}
         if not updated:
             return {"content": [{"type": "text", "text": f"❌ 条目 `{item_id}` 不存在"}]}
+        graph_sync = sync_graph(lightrag_engine, before=[before], after=[updated])
         return {
             "content": [{
                 "type": "text",
-                "text": f"✅ 已更新\n\n{_format_item_table(updated)}\n\n{(updated.get('content') or '')[:500]}",
+                "text": f"✅ 已更新\n\n{_format_item_table(updated)}\n\n{(updated.get('content') or '')[:500]}" + graph_warning(graph_sync),
             }]
         }
 
     # ── kb_deprecate / kb_reverify ──
     elif name == "kb_deprecate":
         item_id = (args.get("id") or "").strip()
+        before = engine.get_by_id(item_id)
         updated = engine.set_status(item_id, "deprecated")
         if not updated:
             return {"content": [{"type": "text", "text": f"❌ 条目 `{item_id}` 不存在"}]}
-        return {"content": [{"type": "text", "text": f"✅ 已标记 deprecated\n\n{_format_item_table(updated)}"}]}
+        graph_sync = sync_graph(lightrag_engine, before=[before], after=[updated])
+        return {"content": [{"type": "text", "text": f"✅ 已标记 deprecated\n\n{_format_item_table(updated)}" + graph_warning(graph_sync)}]}
 
     elif name == "kb_reverify":
         item_id = (args.get("id") or "").strip()
+        before = engine.get_by_id(item_id)
         updated = engine.set_status(item_id, "published", refresh_verify=True)
         if not updated:
             return {"content": [{"type": "text", "text": f"❌ 条目 `{item_id}` 不存在"}]}
-        return {"content": [{"type": "text", "text": f"✅ 已 reverify\n\n{_format_item_table(updated)}"}]}
+        graph_sync = sync_graph(lightrag_engine, before=[before], after=[updated])
+        return {"content": [{"type": "text", "text": f"✅ 已 reverify\n\n{_format_item_table(updated)}" + graph_warning(graph_sync)}]}
 
     # ── kb_delete ──
     elif name == "kb_delete":
         item_id = args.get("id", "").strip()
         doc_type = args.get("doc_type", "").strip()
         if item_id:
+            before = engine.get_by_id(item_id)
             ok = engine.delete(item_id)
             if ok:
-                return {"content": [{"type": "text", "text": f"✅ 条目 `{item_id}` 已删除"}]}
+                graph_sync = sync_graph(lightrag_engine, before=[before])
+                return {"content": [{"type": "text", "text": f"Deleted {item_id}" + graph_warning(graph_sync)}]}
             else:
                 return {"content": [{"type": "text", "text": f"❌ 条目 `{item_id}` 不存在"}]}
         elif doc_type:
-            count = engine.delete_many(doc_type=doc_type)
-            return {"content": [{"type": "text", "text": f"✅ 已删除 {count} 条（类型={doc_type}）"}]}
+            try:
+                before = engine._parent_documents(doc_type=normalize_doc_type(doc_type, strict=True))
+                count = engine.delete_many(doc_type=doc_type)
+                graph_sync = sync_graph(lightrag_engine, before=before)
+            except ValueError as exc:
+                return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+            return {"content": [{"type": "text", "text": f"Deleted {count} records ({doc_type})" + graph_warning(graph_sync)}]}
         else:
             return {"content": [{"type": "text", "text": "❌ 请提供 id（删单条）或 doc_type（批量删除）"}]}
 
@@ -901,7 +922,7 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
                     text += f"> {content}\n\n"
         else:
             text += "无可用的向量搜索结果\n\n"
-        if lightrag_engine.is_available():
+        if not any(args.get(k) for k in ("doc_type", "game", "app", "category")) and lightrag_engine.is_available():
             graph_result = lightrag_engine.search(query, n_results)
             if graph_result.get("ok") and graph_result.get("entities"):
                 text += f"### 🕸️ 图谱增强（{len(graph_result['entities'])} 实体）\n"
@@ -1242,7 +1263,7 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
             all_metas = []
             for i, eid in enumerate(existing_ids):
                 em = exact_matches["metadatas"][i] if exact_matches["metadatas"] else {}
-                all_metas.append(em)
+                all_metas.append((mem_engine or engine)._extract_brain_meta(em))
 
             # 合并统计
             total_tries = sum(m.get("tries", 1) for m in all_metas)
@@ -1280,15 +1301,17 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
             # 删除重复记录（保留第一条，合并到它）
             keep_id = existing_ids[0]
             dup_ids = existing_ids[1:]
+            target_engine = mem_engine or engine
+            # Normalize legacy flat and nested counters, keep the previous note unless a new one is supplied.
+            fields = {"metadata": merged_meta}
+            if note:
+                fields["content"] = note
+            updated = target_engine.update(keep_id, **fields)
+            if not updated:
+                return {"content": [{"type": "text", "text": "Memory update failed"}], "isError": True}
             if dup_ids:
-                (mem_engine or engine).collection.delete(ids=dup_ids)
-
-            # 更新笔记（新 note 覆盖旧 note）
-            # 注意：不传 documents 避免触发 ChromaDB 重嵌入（降维不匹配问题）
-            (mem_engine or engine).collection.update(
-                ids=[keep_id],
-                metadatas=[merged_meta],
-            )
+                target_engine.collection.delete(ids=dup_ids)
+                target_engine._invalidate_bm25()
             return {"content": [{"type": "text", "text": (
                 f"✅ 经验已更新: 「{pathsig}」\n"
                 f"最新爽感: {pleasure:+d} | 累计探索 {new_tries} 次 | 平均爽感 {new_avg:.1f} | 可靠性 {merged_meta.get('reliability', 0):.0%}"
@@ -1416,6 +1439,7 @@ def handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None)
         # 实际执行删除
         if to_delete:
             (mem_engine or engine).collection.delete(ids=list(to_delete))
+            (mem_engine or engine)._invalidate_bm25()
             msg = f"🧹 **mb_prune 已完成**\n\n"
             msg += f"清理前: {total_before} 条\n"
             msg += f"已删除: {total_to_delete} 条\n"
@@ -1440,77 +1464,8 @@ async def async_handle_tool(name: str, args: dict, engine, lightrag_engine, mem_
     if name in ("kb_graph_search", "kb_agentic_search", "kb_graph_status"):
         return await _async_graph_tool(name, args, engine, lightrag_engine)
     # 写入工具用 async_insert（避免在 async 上下文调用 asyncio.run()）
-    if name == "kb_add":
-        return await _async_add(args, engine, lightrag_engine)
-    if name == "kb_add_batch":
-        return await _async_add_batch(args, engine, lightrag_engine)
-    # 其他工具直接走同步版（纯读取，不涉及 asyncio.run）
-    return handle_tool(name, args, engine, lightrag_engine, mem_engine)
-
-
-async def _async_add(args: dict, engine, lightrag_engine) -> dict:
-    """异步添加单条（用 async_insert 避免 asyncio.run 崩溃）"""
-    try:
-        item = _make_item(args)
-    except ValueError as e:
-        return {"content": [{"type": "text", "text": f"❌ {e}"}]}
-    item.id = item.gen_id()
-    try:
-        engine.add(item)
-    except ValueError as e:
-        return {"content": [{"type": "text", "text": f"❌ {e}"}]}
-    if should_index_graph(item.doc_type) and lightrag_engine.is_available():
-        await lightrag_engine.async_insert([item.get_lightrag_text()], ids=[item.id])
-    return {
-        "content": [{
-            "type": "text",
-            "text": (
-                f"✅ 条目已添加\n\n"
-                f"{_format_item_table(item.to_dict())}"
-                f"\n可用 kb_get 传入 ID `{item.id}` 查看详情"
-            ),
-        }]
-    }
-
-
-async def _async_add_batch(args: dict, engine, lightrag_engine) -> dict:
-    """异步批量添加（用 async_insert 避免 asyncio.run 崩溃）"""
-    raw_items = args.get("items", [])
-    if not isinstance(raw_items, list) or not raw_items:
-        return {"content": [{"type": "text", "text": "❌ items 必须是数组"}]}
-    added = []
-    errors = []
-    for i, c in enumerate(raw_items):
-        try:
-            if not isinstance(c, dict):
-                errors.append(f"第 {i+1} 条：参数格式错误")
-                continue
-            item = _make_item(c)
-            item.id = item.gen_id()
-            engine.add(item)
-            added.append(item)
-        except ValueError as e:
-            errors.append(f"第 {i+1} 条：{e}")
-    graph_items = [it for it in added if should_index_graph(it.doc_type)]
-    if graph_items and lightrag_engine.is_available():
-        texts = [it.get_lightrag_text() for it in graph_items]
-        ids = [it.id for it in graph_items]
-        await lightrag_engine.async_insert(texts, ids=ids)
-
-    summary = f"✅ 成功添加 {len(added)} 条"
-    if errors:
-        summary += f"，{len(errors)} 条失败:\n" + "\n".join(errors)
-    if added:
-        types = Counter(it.doc_type for it in added)
-        summary += "\n\n**按类型分布:**\n"
-        for dt, count in types.most_common():
-            summary += f"- {dt}: {count} 条\n"
-        summary += "\n**新增条目 ID:**\n"
-        for it in added[:10]:
-            summary += f"- `{it.id}` — {it.title}\n"
-        if len(added) > 10:
-            summary += f"  ... 还有 {len(added) - 10} 条\n"
-    return {"content": [{"type": "text", "text": summary}]}
+    import asyncio
+    return await asyncio.to_thread(handle_tool, name, args, engine, lightrag_engine, mem_engine)
 
 
 async def _async_graph_tool(name: str, args: dict, engine, lightrag_engine) -> dict:
@@ -1558,7 +1513,7 @@ async def _async_graph_tool(name: str, args: dict, engine, lightrag_engine) -> d
                 include_retired=bool(args.get("include_retired", False)),
             )
         ]
-        has_graph = lightrag_engine.is_available()
+        has_graph = not any(args.get(k) for k in ("doc_type", "game", "app", "category")) and lightrag_engine.is_available()
         if has_graph:
             tasks.append(asyncio.wait_for(lightrag_engine.async_search(query, n_results), timeout=3.0))
 
@@ -1607,7 +1562,7 @@ async def _async_graph_tool(name: str, args: dict, engine, lightrag_engine) -> d
         return {"content": [{"type": "text", "text": text.strip()}]}
 
     elif name == "kb_graph_status":
-        status = lightrag_engine.get_status()
+        status = await lightrag_engine.async_get_status()
         text = "## 📊 LightRAG 状态\n\n"
         text += f"| 字段 | 值 |\n|------|-----|\n"
         text += f"| 启用 | {'✅ 是' if status.get('enabled') else '❌ 否'} |\n"

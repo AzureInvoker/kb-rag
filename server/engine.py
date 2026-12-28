@@ -6,6 +6,7 @@ import os
 import json
 import logging
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -60,6 +61,7 @@ class VectorEngine:
         self._collection = None
         self._embedder = None
         self._init_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._enable_chunking = _cfg.chunk_enabled if enable_chunking is None else enable_chunking
         self._enable_rerank = _cfg.rerank_enabled if enable_rerank is None else enable_rerank
         self._chunk_min_chars = 1000 if _cfg is None else _cfg.chunk_min_chars
@@ -159,7 +161,12 @@ class VectorEngine:
                 metadata={"hnsw:space": "cosine"},
             )
             logger.info("ChromaDB 就绪")
-            self._validate_dimension()
+            try:
+                self._validate_dimension()
+            except Exception:
+                self._collection = None
+                self._embedder = None
+                raise
 
     def _validate_dimension(self):
         try:
@@ -266,7 +273,7 @@ class VectorEngine:
         flat = {k: v for k, v in meta.items() if k not in _CHROMA_RESERVED}
         result = dict(nested)
         for k, v in flat.items():
-            if v is not None and v != "" and v != 0:
+            if v is not None and v != "":
                 result[k] = v
         return result
 
@@ -310,7 +317,10 @@ class VectorEngine:
     ) -> dict:
         content = full_content or item.content
         store_parent_content = content if (not is_chunk or chunk_index == 0) else ""
+        brain_fields = {k: v for k, v in (item.metadata or {}).items()
+                        if k not in _CHROMA_RESERVED and isinstance(v, (str, int, float, bool))}
         return {
+            **(brain_fields if item.doc_type == "brain_memory" else {}),
             "id": item.id,
             "doc_type": item.doc_type,
             "title": item.title,
@@ -365,106 +375,70 @@ class VectorEngine:
             "source_quality": meta.get("source_quality", "curated") or "curated",
         }
 
-    def _add_single(
-        self,
-        item: KnowledgeItem,
-        *,
-        parent_id: str,
-        chunk_index: int = 0,
-        is_chunk: bool = False,
-        full_content: str = "",
-    ) -> str:
-        if not item.id:
-            item.id = item.gen_id()
-        embed_text = item.get_embedding_text()
-        full = full_content or item.content
-        if is_chunk:
-            doc_store = embed_text
-        else:
-            doc_store = item.get_bm25_text()
-        emb = self.embedder.encode([embed_text]).tolist()
-        meta = self._build_chroma_metadata(
-            item,
-            parent_id=parent_id,
-            chunk_index=chunk_index,
-            is_chunk=is_chunk,
-            full_content=full_content,
-        )
-        self.collection.upsert(
-            ids=[item.id],
-            embeddings=emb,
-            metadatas=[meta],
-            documents=[doc_store],
-        )
-        self._invalidate_bm25()
-        return item.id
-
-    def _delete_by_parent(self, parent_id: str) -> int:
-        try:
-            existing = self.collection.get(where={"parent_id": parent_id})
-            ids = list(existing.get("ids") or [])
-            if parent_id not in ids:
-                probe = self.collection.get(ids=[parent_id])
-                if probe.get("ids"):
-                    ids.append(parent_id)
-            if not ids:
-                return 0
-            self.collection.delete(ids=ids)
-            self._invalidate_bm25()
-            return len(ids)
-        except Exception:
-            return 0
+    def _parent_record_ids(self, parent_id: str) -> list[str]:
+        ids = list(self.collection.get(where={"parent_id": parent_id}, include=[]).get("ids") or [])
+        if parent_id not in ids and self.collection.get(ids=[parent_id], include=[]).get("ids"):
+            ids.append(parent_id)
+        return ids
 
     def add(self, item: KnowledgeItem) -> str:
-        item = self._prepare_item_for_write(item)
-        parent_id = item.id or item.gen_id()
-        item.id = parent_id
-        full_content = item.content or ""
+        """Prepare every embedding before replacing a logical document."""
+        with self._write_lock:
+            item = self._prepare_item_for_write(item)
+            parent_id = item.id or item.gen_id()
+            item.id = parent_id
+            full_content = item.content or ""
+            chunks = []
+            if (self._enable_chunking and not should_skip_chunking(item.doc_type)
+                    and len(full_content) > self._chunk_min_chars):
+                chunks = split_content(full_content, self._chunk_size, self._chunk_overlap)
+            is_chunked = len(chunks) > 1
+            records = [replace(item, id=f"{parent_id}_c{i}", content=part)
+                       for i, part in enumerate(chunks)] if is_chunked else [item]
+            ids = [record.id for record in records]
+            texts = [record.get_embedding_text() for record in records]
+            documents = texts if is_chunked else [item.get_bm25_text()]
+            metadatas = [self._build_chroma_metadata(
+                record, parent_id=parent_id, chunk_index=i,
+                is_chunk=is_chunked, full_content=full_content,
+            ) for i, record in enumerate(records)]
+            # No previous record is touched if encoding fails.
+            embeddings = self.embedder.encode(texts).tolist()
+            previous_ids = self._parent_record_ids(parent_id)
+            previous = (self.collection.get(ids=previous_ids, include=["embeddings", "metadatas", "documents"])
+                        if previous_ids else None)
+            stale_ids = [doc_id for doc_id in previous_ids if doc_id not in ids]
+            try:
+                self.collection.upsert(ids=ids, embeddings=embeddings, metadatas=metadatas, documents=documents)
+                if stale_ids:
+                    self.collection.delete(ids=stale_ids)
+            except Exception:
+                # Chroma has no cross-operation transaction here. Restore what we read if
+                # the write completed only partially; propagate the original failure.
+                try:
+                    if previous and previous["ids"]:
+                        old_embeddings = previous["embeddings"]
+                        if hasattr(old_embeddings, "tolist"):
+                            old_embeddings = old_embeddings.tolist()
+                        self.collection.upsert(ids=previous["ids"], embeddings=old_embeddings,
+                                               documents=previous["documents"], metadatas=previous["metadatas"])
+                    new_ids = [doc_id for doc_id in ids if doc_id not in previous_ids]
+                    if new_ids:
+                        self.collection.delete(ids=new_ids)
+                except Exception:
+                    logger.exception("Rollback failed for parent %s; check storage before retrying", parent_id)
+                raise
+            finally:
+                self._invalidate_bm25()
+            return parent_id
 
-        use_chunking = (
-            self._enable_chunking
-            and not should_skip_chunking(item.doc_type)
-            and len(full_content) > self._chunk_min_chars
-        )
-        if not use_chunking:
-            self._delete_by_parent(parent_id)
-            return self._add_single(
-                item, parent_id=parent_id, full_content=full_content,
-            )
-
-        chunks = split_content(full_content, self._chunk_size, self._chunk_overlap)
-        self._delete_by_parent(parent_id)
-        if len(chunks) <= 1:
-            return self._add_single(
-                item, parent_id=parent_id, full_content=full_content,
-            )
-
-        for i, chunk_text in enumerate(chunks):
-            chunk_item = KnowledgeItem(
-                id=f"{parent_id}_c{i}",
-                doc_type=item.doc_type,
-                title=item.title,
-                content=chunk_text,
-                metadata=item.metadata,
-                tags=item.tags,
-                created_at=item.created_at,
-                category=item.category,
-                game=item.game,
-                app=item.app,
-                governance_status=item.governance_status,
-                version=item.version,
-                updated_at=item.updated_at,
-                next_verify_at=item.next_verify_at,
-                source_quality=item.source_quality,
-            )
-            self._add_single(
-                chunk_item,
-                parent_id=parent_id,
-                chunk_index=i,
-                is_chunk=True,
-                full_content=full_content,
-            )
-        return parent_id
+    def _delete_by_parent(self, parent_id: str) -> int:
+        ids = self._parent_record_ids(parent_id)
+        if not ids:
+            return 0
+        self.collection.delete(ids=ids)
+        self._invalidate_bm25()
+        return len(ids)
 
     def add_many(self, items: list[KnowledgeItem]) -> int:
         if not items:
@@ -519,6 +493,10 @@ class VectorEngine:
             return False
 
     def update(self, item_id: str, **fields) -> Optional[dict]:
+        with self._write_lock:
+            return self._update_locked(item_id, **fields)
+
+    def _update_locked(self, item_id: str, **fields) -> Optional[dict]:
         """合并更新条目。改正文/标题则重建向量；只改 meta 则 update。"""
         current = self.get_by_id(item_id)
         if not current:
@@ -542,7 +520,7 @@ class VectorEngine:
             source_quality=current.get("source_quality") or "curated",
         )
 
-        content_keys = {"title", "content"}
+        content_keys = {"title", "content", "doc_type", "metadata", "app", "game", "category", "tags"}
         touch_content = False
         explicit_next_verify = fields.get("next_verify_at")
         for key, value in fields.items():
@@ -559,6 +537,14 @@ class VectorEngine:
             if key in content_keys:
                 touch_content = True
 
+        if "doc_type" in fields and normalize_doc_type(fields["doc_type"]) != current.get("doc_type"):
+            if "brain_memory" in (normalize_doc_type(fields["doc_type"]), current.get("doc_type")):
+                raise ValueError("Cannot change between brain_memory and public knowledge types")
+            item.next_verify_at = ""
+        # Keep canonical dimensions consistent with nested metadata.
+        for key in ("app", "game", "category"):
+            if key in fields:
+                item.metadata[key] = getattr(item, key)
         item.version = int(item.version or 1) + 1
         item.updated_at = now_str()
         # 避免 prepare 覆盖调用方指定的 next_verify_at
@@ -638,33 +624,28 @@ class VectorEngine:
         if dry_run:
             return {"dry_run": True, "count": len(candidates), "ids": candidates[:50]}
         updated = 0
+        updated_ids = []
         for iid in candidates:
             if self.set_status(iid, "archived"):
                 updated += 1
-        return {"dry_run": False, "count": updated, "ids": candidates[:50]}
+                updated_ids.append(iid)
+        return {"dry_run": False, "count": updated, "ids": candidates[:50], "updated_ids": updated_ids}
 
     def delete(self, item_id: str) -> bool:
-        deleted = self._delete_by_parent(item_id)
-        if deleted:
-            return True
-        try:
-            self.collection.delete(ids=[item_id])
-            self._invalidate_bm25()
-            return True
-        except Exception:
-            return False
+        with self._write_lock:
+            # A missing ID is not a successful deletion.
+            return bool(self._delete_by_parent(item_id))
 
     def delete_many(self, doc_type: str = None) -> int:
-        where = {"doc_type": doc_type} if doc_type else None
-        try:
-            existing = self.collection.get(where=where)
-            ids = existing.get("ids") or []
+        if not isinstance(doc_type, str) or not doc_type.strip():
+            raise ValueError("doc_type is required for bulk deletion")
+        where = {"doc_type": normalize_doc_type(doc_type, strict=True)}
+        with self._write_lock:
+            ids = self.collection.get(where=where, include=[]).get("ids") or []
             if ids:
                 self.collection.delete(ids=ids)
                 self._invalidate_bm25()
             return len(ids)
-        except Exception:
-            return 0
 
     def _bm25_corpus_text(self, meta: dict, doc_text: str) -> str:
         title = meta.get("title", "")
@@ -675,6 +656,12 @@ class VectorEngine:
         else:
             body = self._stored_content(meta, doc_text)
         return f"{title} {doc_type} {tags_str} {body}".strip()
+
+    @staticmethod
+    def _matches_where(meta: dict, where: dict) -> bool:
+        if "$and" in where:
+            return all(VectorEngine._matches_where(meta, clause) for clause in where["$and"])
+        return all(meta.get(key) == value for key, value in where.items())
 
     def _bm25_search(self, query: str, where_clause: dict = None) -> list[tuple[str, float]]:
         import jieba
@@ -716,8 +703,7 @@ class VectorEngine:
             if scores[i] <= 0:
                 continue
             if where_clause:
-                skip = any(metadata[i].get(k) != v for k, v in where_clause.items())
-                if skip:
+                if not self._matches_where(metadata[i], where_clause):
                     continue
             results.append((doc_id, float(scores[i])))
 
@@ -788,7 +774,7 @@ class VectorEngine:
         def _apply_penalties(rows: list[dict]) -> list[dict]:
             out = []
             for r in rows:
-                score = float(r.get("rrf_score") or r.get("score") or 0)
+                score = float(r.get("_rank_score", r.get("rrf_score", r.get("score", 0))))
                 status = (r.get("governance_status") or "published").lower()
                 if not include_retired and status in RETIRED_STATUSES:
                     continue
@@ -799,9 +785,9 @@ class VectorEngine:
                 if status == "stale":
                     score *= self._stale_penalty
                 r = dict(r)
-                r["rrf_score"] = round(score, 6)
+                r["_rank_score"] = score
                 out.append(r)
-            out.sort(key=lambda x: -float(x.get("rrf_score") or 0))
+            out.sort(key=lambda x: -float(x["_rank_score"]))
             return out
 
         def _hard_filter(rows: list[dict]) -> list[dict]:
@@ -827,22 +813,13 @@ class VectorEngine:
 
         penalized = _apply_penalties(results)
         filtered = _hard_filter(penalized)
-        relaxed = False
-        if (game or app or category or tags_any) and not filtered and penalized:
-            filtered = penalized
-            relaxed = True
-
-        max_rrf = max((float(r.get("rrf_score") or 0) for r in filtered), default=0.0)
+        max_score = max((float(r["_rank_score"]) for r in filtered), default=0.0)
         final = []
         for i, r in enumerate(filtered[:n_results]):
             row = dict(r)
-            raw = float(row.get("rrf_score") or 0)
+            raw = float(row.pop("_rank_score"))
             row["rank"] = i + 1
-            row["score"] = round((raw / max_rrf) if max_rrf > 0 else 0.0, 4)
-            if relaxed:
-                row["filter_relaxed"] = True
-                if filter_relaxed_hint:
-                    row["filter_hint"] = filter_relaxed_hint
+            row["score"] = round((raw / max_score) if max_score > 0 else 0.0, 4)
             final.append(row)
         return final
 
@@ -862,7 +839,7 @@ class VectorEngine:
         query_emb = self._encode_query(query)
         where_clause = self._build_where(doc_type=doc_type, game=game, app=app, category=category)
         # Chroma where 对缺失字段的旧数据不友好：硬过滤放到后处理，where 只用 doc_type
-        chroma_where = {"doc_type": normalize_doc_type(doc_type)} if doc_type else None
+        chroma_where = where_clause
 
         try:
             vec_results = self.collection.query(
@@ -928,9 +905,9 @@ class VectorEngine:
                     query, candidates, top_k=max(self._rerank_top_n, n_results * 3),
                 )
                 # rerank 后用 rerank score 作为 rrf_score 继续后处理
-                for c in candidates:
-                    if "rerank_score" in c:
-                        c["rrf_score"] = float(c["rerank_score"])
+                # Rerank logits can be negative; preserve ordering with a positive rank score.
+                for rank, c in enumerate(candidates):
+                    c["_rank_score"] = 1.0 / (self._rrf_k + rank + 1)
             except Exception as exc:
                 logger.warning("Reranker 失败，回退 RRF 排序: %s", exc)
 
@@ -962,9 +939,12 @@ class VectorEngine:
 
         if meta.get("is_chunk") or results["ids"][i] != parent_id:
             siblings = self.collection.get(where={"parent_id": parent_id})
-            for j, sm in enumerate(siblings.get("metadatas") or []):
-                full_content = self._stored_content(sm, siblings["documents"][j] if siblings.get("documents") else "")
-                if full_content:
+            siblings_meta = siblings.get("metadatas") or []
+            # Only chunk zero contains the complete document; never treat a later chunk as full content.
+            for sm in sorted(siblings_meta, key=lambda m: int(m.get("chunk_index") or 0)):
+                parent_content = sm.get("parent_content") or (sm.get("content") if not sm.get("chunk_index") else None)
+                if isinstance(parent_content, str) and parent_content.strip():
+                    full_content = parent_content
                     break
 
         return {

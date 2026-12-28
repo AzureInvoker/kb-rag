@@ -23,7 +23,17 @@ def main() -> None:
 
     from server.engine import get_engine
 
-    result = get_engine().archive_stale_batch(dry_run=dry_run)
+    engine = get_engine()
+    if dry_run:
+        result = engine.archive_stale_batch(dry_run=True)
+    else:
+        from config import get_config
+        from server.graph_sync import sync_graph
+        from server.lightrag_engine import LightRAGEngine
+        before = {row["id"]: row for row in engine._parent_documents(governance_status="stale")}
+        result = engine.archive_stale_batch(dry_run=False)
+        result["graph_sync"] = sync_graph(LightRAGEngine(get_config()),
+                                         before=[before[i] for i in result.pop("updated_ids") if i in before])
     logger.info("archive_stale: %s", result)
 
 

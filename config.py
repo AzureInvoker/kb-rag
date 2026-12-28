@@ -37,7 +37,7 @@ def _find_project_root() -> Path:
 def _load_config_file() -> dict:
     config_file = _find_project_root() / "config.yaml"
     if config_file.exists():
-        with open(config_file, "r") as f:
+        with open(config_file, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}
 
@@ -59,14 +59,16 @@ class Config:
 
         # ── API ──
         self.api_host = os.getenv("KB_API_HOST", os.getenv("TC_API_HOST",
-                                  api_cfg.get("host", "0.0.0.0")))
+                                  api_cfg.get("host", "127.0.0.1")))
+        # Optional static bearer token; never print or commit its value.
+        self.api_token = os.getenv("KB_API_TOKEN", "").strip()
         api_port_env = os.getenv("KB_API_PORT", os.getenv("TC_API_PORT"))
         self.api_port = int(api_port_env) if api_port_env else api_cfg.get("port", 8766)
 
         # ── Engine ──
         self.embed_model = os.getenv("KB_EMBED_MODEL", os.getenv("TC_EMBED_MODEL",
                                     engine_cfg.get("embed_model", "BAAI/bge-small-zh-v1.5")))
-        self.collection_name = engine_cfg.get("collection_name", "knowledge_items")
+        self.collection_name = os.getenv("KB_COLLECTION_NAME", engine_cfg.get("collection_name", "knowledge_items"))
 
         chroma_dir = engine_cfg.get("chroma_dir", ".chroma_db")
         chroma_env = os.getenv("KB_CHROMA_DIR", os.getenv("TC_CHROMA_DIR"))

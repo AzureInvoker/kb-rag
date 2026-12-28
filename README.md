@@ -103,3 +103,36 @@ lightrag.embed_model: "BAAI/bge-small-zh-v1.5"
 | kb_deprecate / kb_reverify | 淘汰 / 重新验证 |
 | kb_delete / kb_list / kb_stats | 删除 / 浏览 / 统计 |
 | mb_check / mb_remember / mb_avoid / mb_prune | 路径脑（独立库） |
+
+
+## Maintenance and security notes
+
+- The HTTP server defaults to loopback (127.0.0.1). The local UI and local MCP
+  HTTP clients can work without a token on loopback only. For LAN deployments,
+  set the API host to the intended interface and set KB_API_TOKEN to a strong
+  secret in the server environment. Use HTTPS (e.g. a trusted reverse proxy)
+  outside loopback; the token is not encryption. MCP/REST clients send
+  Authorization: Bearer <token>. Browsers can use HTTP Basic authentication
+  with username kb and the same token as password. Do not put tokens in URLs,
+  source files, or logs. Cross-origin browser writes are blocked.
+- Bulk deletion requires an explicit valid document type. Missing or empty
+  types no longer represent "delete everything".
+- Existing memory data created by old releases may have type doc in the
+  dedicated memory store. After stopping writers and backing up the memory
+  directory, run python scripts/repair_memory_type.py for a preview, then
+  explicitly add --apply if the count is expected. No automatic migration.
+- REST and MCP mutations return graph synchronization status or a warning.
+  A failed graph operation blocks graph reads until a verified rebuild; the
+  vector write may already have succeeded. Stop the server, back up and move
+  the old graph storage directory aside, then use scripts/backfill_lightrag.py
+  on a fresh directory with graph enabled. Verify status before serving traffic.
+  Rebuild the graph after any direct offline import, wipe or manual database edit.
+  Vector and graph storage do not share a transaction; never operate on their
+  data files while the server is running. A sudden process crash can still
+  require a consistency check or rebuild.
+- Exact app/game/category filtering now returns no matches instead of silently
+  returning another application's controls. Reranking uses a positive rank
+  score with quality/freshness penalties; raw RRF and reranker scores are retained.
+- Storage replacement encodes all chunks before writing and uses one batched
+  upsert with best-effort rollback; keep backups because Chroma does not expose
+  a cross-operation/multi-store transaction to this application.

@@ -51,13 +51,13 @@ def dedupe_by_parent(results: list[dict]) -> list[dict]:
     for row in results:
         pid = row.get("parent_id") or row["id"]
         prev = best.get(pid)
-        if prev is None or float(row["score"]) > float(prev["score"]):
+        if prev is None or float(row.get("_rank_score", row["score"])) > float(prev.get("_rank_score", prev["score"])):
             out = dict(row)
             out["parent_id"] = pid
             if row.get("is_chunk"):
                 out["id"] = pid
             best[pid] = out
-    return sorted(best.values(), key=lambda x: -float(x["score"]))
+    return sorted(best.values(), key=lambda x: -float(x.get("_rank_score", x["score"])))
 
 
 class Reranker:
@@ -90,9 +90,9 @@ class Reranker:
         ranked = []
         for i, cand in enumerate(cands_to_score):
             row = dict(cand)
-            row["score"] = round(float(scores[i]), 4)
+            row["rerank_score"] = round(float(scores[i]), 4)
             ranked.append(row)
-        ranked.sort(key=lambda x: -float(x["score"]))
+        ranked.sort(key=lambda x: -float(x["rerank_score"]))
         # 补充未参与重排的候选（排在后面）
         if len(candidates) > max_cands:
             ranked.extend(candidates[max_cands:])

@@ -2,17 +2,20 @@
 通用知识库 — REST API + MCP SSE
 """
 
+import base64
+import hmac
+import ipaddress
 import json
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from functools import wraps
 from datetime import datetime
 
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,6 +26,7 @@ except ImportError:
     from config import get_config
 from .lightrag_engine import LightRAGEngine
 from .search import SearchRouter
+from .graph_sync import sync_graph
 from .mcp_handler import TOOLS, handle_tool, async_handle_tool, _clean_text, _clean_list, _make_item
 
 logger = logging.getLogger("api")
@@ -35,6 +39,8 @@ logger = logging.getLogger("api")
 async def lifespan(app: FastAPI):
     engine = get_engine()
     cfg = get_config()
+    if not cfg.api_token and not _is_loopback(cfg.api_host):
+        raise RuntimeError("KB_API_TOKEN is required for a non-loopback API host")
     mem_engine = VectorEngine(
         chroma_dir=cfg.memory_chroma_dir,
         embed_model=cfg.memory_embed_model,
@@ -81,13 +87,44 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def require_api_auth(request: Request, call_next):
+    token = get_config().api_token
+    if token:
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        candidate = ""
+        if scheme.lower() == "bearer":
+            candidate = value.strip()
+        elif scheme.lower() == "basic":
+            try:
+                user, _, password = base64.b64decode(value, validate=True).decode("utf-8").partition(":")
+                if user == "kb":
+                    candidate = password
+            except (ValueError, UnicodeError):
+                pass
+        if not candidate or not hmac.compare_digest(candidate.encode(), token.encode()):
+            return JSONResponse({"detail": "Authentication required"}, status_code=401,
+                                headers={"WWW-Authenticate": 'Basic realm="kb-rag"'})
+    else:
+        # Refuse non-local clients and DNS-rebinding Host headers in tokenless mode.
+        if not request.client or not _is_loopback(request.client.host) or not _is_loopback(request.url.hostname or ""):
+            return JSONResponse({"detail": "Local access only; configure KB_API_TOKEN"}, status_code=403)
+
+    # Browser requests can carry cached Basic credentials; reject cross-origin writes.
+    origin = request.headers.get("origin")
+    if origin and request.method not in ("GET", "HEAD", "OPTIONS") and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+        return JSONResponse({"detail": "Cross-origin write denied"}, status_code=403)
+    return await call_next(request)
+
 
 
 # ── Pydantic 模型 ──
@@ -155,7 +192,7 @@ def health():
 @app.get("/api/v1/search")
 async def search(
     query: str = Query(..., description="搜索关键词"),
-    n_results: int = Query(default=10, le=20),
+    n_results: int = Query(default=10, ge=1, le=20),
     doc_type: str = Query(default=None, description="文档类型筛选"),
     game: Optional[str] = Query(default=None),
     # 参数名不能叫 app，否则会遮蔽 FastAPI 的 app 对象
@@ -184,7 +221,7 @@ async def search(
 async def list_items(
     doc_type: str = Query(default=None, description="按文档类型筛选"),
     offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     game: Optional[str] = Query(default=None),
     # 参数名不能叫 app，否则会遮蔽 FastAPI 的 app 对象
     app_name: Optional[str] = Query(default=None, alias="app", description="应用过滤"),
@@ -220,7 +257,16 @@ async def get_item(item_id: str):
     return item
 
 
+def _serialized_kb_write(fn):
+    @wraps(fn)
+    def run(*args, **kwargs):
+        with app.state.engine._write_lock:
+            return fn(*args, **kwargs)
+    return run
+
+
 @app.post("/api/v1/items", status_code=201)
+@_serialized_kb_write
 def add_item(data: ItemCreate):
     """添加单条"""
     from .taxonomy import should_index_graph
@@ -234,14 +280,15 @@ def add_item(data: ItemCreate):
         app.state.engine.add(item)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if should_index_graph(item.doc_type) and app.state.lightrag.is_available():
-        app.state.lightrag.insert([item.get_lightrag_text()], ids=[item.id])
-    return {"id": item.id, "title": item.title, "doc_type": item.doc_type, "app": item.app}
+    graph_sync = sync_graph(app.state.lightrag, after=[item])
+    return {"id": item.id, "title": item.title, "doc_type": item.doc_type, "app": item.app, "graph_sync": graph_sync}
 
 
 @app.patch("/api/v1/items/{item_id}")
+@_serialized_kb_write
 def patch_item(item_id: str, data: ItemUpdate):
     """更新条目"""
+    before = app.state.engine.get_by_id(item_id)
     payload = {k: v for k, v in data.model_dump().items() if v is not None}
     try:
         updated = app.state.engine.update(item_id, **payload)
@@ -249,26 +296,34 @@ def patch_item(item_id: str, data: ItemUpdate):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail=f"条目 {item_id} 不存在")
+    updated["graph_sync"] = sync_graph(app.state.lightrag, before=[before], after=[updated])
     return updated
 
 
 @app.post("/api/v1/items/{item_id}/deprecate")
+@_serialized_kb_write
 def deprecate_item(item_id: str):
+    before = app.state.engine.get_by_id(item_id)
     updated = app.state.engine.set_status(item_id, "deprecated")
     if not updated:
         raise HTTPException(status_code=404, detail=f"条目 {item_id} 不存在")
+    updated["graph_sync"] = sync_graph(app.state.lightrag, before=[before], after=[updated])
     return updated
 
 
 @app.post("/api/v1/items/{item_id}/reverify")
+@_serialized_kb_write
 def reverify_item(item_id: str):
+    before = app.state.engine.get_by_id(item_id)
     updated = app.state.engine.set_status(item_id, "published", refresh_verify=True)
     if not updated:
         raise HTTPException(status_code=404, detail=f"条目 {item_id} 不存在")
+    updated["graph_sync"] = sync_graph(app.state.lightrag, before=[before], after=[updated])
     return updated
 
 
 @app.post("/api/v1/items/batch", status_code=201)
+@_serialized_kb_write
 def add_items_batch(data: ItemBatchCreate):
     """批量添加"""
     from .taxonomy import should_index_graph
@@ -283,33 +338,42 @@ def add_items_batch(data: ItemBatchCreate):
             added.append(item)
         except Exception as e:
             errors.append({"index": i, "error": str(e)})
-    graph_items = [it for it in added if should_index_graph(it.doc_type)]
-    if graph_items and app.state.lightrag.is_available():
-        texts = [it.get_lightrag_text() for it in graph_items]
-        ids = [it.id for it in graph_items]
-        app.state.lightrag.insert(texts, ids=ids)
+    graph_sync = sync_graph(app.state.lightrag, after=added)
     return {
         "added": len(added),
         "errors": len(errors),
         "error_details": errors if errors else None,
         "ids": [it.id for it in added],
+        "graph_sync": graph_sync,
     }
 
 
 @app.delete("/api/v1/items/{item_id}")
+@_serialized_kb_write
 def delete_item(item_id: str):
     """删除单条"""
+    before = app.state.engine.get_by_id(item_id)
     ok = app.state.engine.delete(item_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"条目 {item_id} 不存在")
-    return {"deleted": item_id}
+    return {"deleted": item_id, "graph_sync": sync_graph(app.state.lightrag, before=[before])}
 
 
 @app.delete("/api/v1/items")
+@_serialized_kb_write
 def delete_items_bulk(doc_type: str = Query(..., description="要删除的文档类型")):
     """按 doc_type 批量删除"""
-    count = app.state.engine.delete_many(doc_type=doc_type)
-    return {"deleted_count": count, "doc_type": doc_type}
+    try:
+        from .taxonomy import normalize_doc_type
+        if not doc_type.strip():
+            raise ValueError("doc_type is required for bulk deletion")
+        doc_type = normalize_doc_type(doc_type, strict=True)
+        before = app.state.engine._parent_documents(doc_type=doc_type)
+        count = app.state.engine.delete_many(doc_type=doc_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"deleted_count": count, "doc_type": doc_type,
+            "graph_sync": sync_graph(app.state.lightrag, before=before)}
 
 
 @app.get("/api/v1/stats")
@@ -333,7 +397,7 @@ def graph_status():
 @app.get("/api/v1/graph/search")
 async def graph_search(
     query: str = Query(..., description="搜索关键词"),
-    n_results: int = Query(default=5, le=20),
+    n_results: int = Query(default=5, ge=1, le=20),
 ):
     """知识图谱搜索"""
     if not app.state.lightrag.is_available():
@@ -364,7 +428,7 @@ async def graph_data(
 @app.get("/api/v1/memory/items")
 def memory_items(
     offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     sort_by: str = Query(default="time", description="排序：time=添加/更新时间倒序（默认）；tries=尝试次数倒序"),
 ):
     """脑记忆列表/分页（默认按时间倒序）"""
@@ -396,7 +460,7 @@ def memory_items(
 @app.get("/api/v1/memory/search")
 def memory_search(
     query: str = Query(..., description="关键词；匹配 pathsig / 正文 / method / source 等，大小写不敏感子串"),
-    n_results: int = Query(default=50, le=200),
+    n_results: int = Query(default=50, ge=1, le=200),
 ):
     """脑记忆关键词搜索（子串匹配，不走语义检索）。
 
@@ -636,11 +700,14 @@ def KnowledgeItem_from_pydantic(data) -> "KnowledgeItem":
     from .taxonomy import compute_next_verify_at, require_ui_control_app
 
     meta = dict(data.metadata or {})
-    app = getattr(data, "app", "") or meta.get("app", "")
+    app_name = getattr(data, "app", "") or meta.get("app", "")
     game = getattr(data, "game", "") or meta.get("game", "")
     category = getattr(data, "category", "") or meta.get("category", "")
-    doc_type = data.doc_type or "doc"
-    app = require_ui_control_app(doc_type, app, meta)
+    from .taxonomy import normalize_doc_type
+    doc_type = normalize_doc_type(data.doc_type or "doc")
+    if doc_type == "brain_memory":
+        raise ValueError("Use mb_remember to write brain_memory")
+    app_name = require_ui_control_app(doc_type, app_name, meta)
     item = KnowledgeItem(
         title=_clean_text(data.title),
         doc_type=doc_type,
@@ -650,7 +717,7 @@ def KnowledgeItem_from_pydantic(data) -> "KnowledgeItem":
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         category=_clean_text(category or ""),
         game=_clean_text(game or ""),
-        app=_clean_text(app or ""),
+        app=_clean_text(app_name or ""),
         governance_status=getattr(data, "governance_status", None) or "published",
     )
     item.next_verify_at = compute_next_verify_at(item.doc_type, app.state.cfg.freshness_sla_days)
