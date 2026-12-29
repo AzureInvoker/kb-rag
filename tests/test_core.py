@@ -134,7 +134,7 @@ def test_make_item_basic():
     })
     assert item.title == "登录测试"
     assert item.doc_type == "test_case"
-    assert item.content == "验证登录"
+    assert item.content == " 验证登录 "
     assert item.metadata["module"] == "登录"
     assert item.tags == ["冒烟"]
     print("  ✅ test_make_item_basic")

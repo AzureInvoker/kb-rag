@@ -251,5 +251,113 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(item.app, "package")
 
 
+
+class FidelityTests(unittest.TestCase):
+    body = "  # case\r\n\r\n- step  \r\n\t1. observe\n~~~python\n    print(r'C:\\new\\run')\n~~~\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+
+    def test_rest_create_batch_and_patch_roundtrip(self):
+        import httpx
+        e = make_engine()
+        cfg = SimpleNamespace(api_token="", freshness_sla_days={})
+        graph = SimpleNamespace(sync_change=lambda ids, items: {"ok": True})
+        async def exercise():
+            tr = httpx.ASGITransport(app=api.app, client=("127.0.0.1", 12345))
+            async with httpx.AsyncClient(transport=tr, base_url="http://localhost") as c:
+                single = await c.post("/api/v1/items", json={"title": "single", "content": self.body})
+                batch = await c.post("/api/v1/items/batch", json={"items": [
+                    {"title": "batch", "content": self.body}, {"title": "blank", "content": " \r\n "}]})
+                self.assertEqual(single.status_code, 201, single.text)
+                self.assertEqual(batch.status_code, 201, batch.text)
+                first = single.json()["id"]
+                second, blank = batch.json()["ids"]
+                for item_id, expected in [(first, self.body), (second, self.body), (blank, " \r\n ")]:
+                    response = await c.get("/api/v1/items/" + item_id)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["content"], expected)
+                self.assertGreater(len(e._parent_record_ids(first)), 1)
+                self.assertEqual((await c.patch("/api/v1/items/" + first, json={"content": ""})).json()["content"], "")
+                self.assertEqual((await c.get("/api/v1/items/" + first)).json()["content"], "")
+                by_id = {r["id"]: r["text"] for r in e.get_all_texts()}
+                self.assertEqual(by_id[second], self.body)
+        with patch.object(api, "get_config", return_value=cfg), patch.dict(
+            api.app.state._state, {"cfg": cfg, "engine": e, "lightrag": graph}
+        ):
+            asyncio.run(exercise())
+
+    def test_mcp_single_batch_update_and_get(self):
+        from server.mcp_handler import handle_tool
+        e = make_engine()
+        graph = SimpleNamespace(sync_change=lambda ids, items: {"ok": False, "message": "offline-test"})
+        for title, method in [("single", "kb_add"), ("batch", "kb_add_batch")]:
+            args = {"title": title, "content": self.body}
+            reply = handle_tool(method, {"items": [args]} if method.endswith("batch") else args, e, graph)
+            self.assertIn("offline-test", reply["content"][0]["text"])
+            item_id = next(row["id"] for row in e.get_all() if row["title"] == title)
+            for body in (self.body, self.body + "  "):
+                if body != self.body:
+                    handle_tool("kb_update", {"id": item_id, "content": body}, e, graph)
+                reply = handle_tool("kb_get", {"id": item_id}, e, graph)
+                self.assertEqual(e.get_by_id(item_id)["content"], body)
+                self.assertTrue(reply["content"][0]["text"].endswith(body))
+
+    def test_legacy_category_and_canonical_precedence(self):
+        e = make_engine()
+        e.add(KnowledgeItem(id="d", title="sample", content="old", category="testcase", game="scope"))
+        meta = e.collection.rows["d"]["metadata"]
+        meta.pop("category")
+        nested = json.loads(meta["metadata_json"])
+        nested["game"] = "wrong"
+        meta["metadata_json"] = json.dumps(nested)
+        self.assertEqual(e.get_by_id("d")["category"], "testcase")
+        self.assertEqual(e.list_parents(category="testcase", game="scope")[1], 1)
+        self.assertEqual(e.list_parents(category="testcase", game="wrong")[1], 0)
+        self.assertTrue(e._matches_where(meta, {"category": "testcase"}))
+        self.assertFalse(e._matches_where(meta, {"game": "wrong"}))
+        hit = e._hit_to_result("d", meta, "old", 0.1)
+        self.assertEqual(e._postprocess_results([hit], n_results=3, game="wrong"), [])
+        result = e.update("d", metadata={"category": "manual"})
+        self.assertEqual(result["category"], "manual")
+        self.assertEqual(e.collection.rows["d"]["metadata"]["category"], "manual")
+        result = e.update("d", category="canonical", metadata={"category": "ignored"})
+        self.assertEqual((result["category"], result["metadata"]["category"]), ("canonical", "canonical"))
+        self.assertEqual(e.update("d", metadata={"category": ""})["category"], "")
+
+    def test_indexed_chunk_is_a_source_slice_not_an_embedding_preview(self):
+        e = make_engine()
+        e._chunk_size, e._chunk_overlap = 1024, 16
+        source = "  " + "x"*850 + "UNIQUE_TAIL" + " "*10 + "abcdef"*150 + "\n"
+        e.add(KnowledgeItem(id="parent", title="sample", content=source))
+        docs = e.collection.rows
+        self.assertEqual(docs["parent_c0"]["document"], source[:1024])
+        self.assertEqual(docs["parent_c1"]["document"], source[1008:])
+        self.assertEqual(e.get_by_id("parent_c1")["content"], source)
+
+    def test_chroma_open_error_does_not_unlink_store(self):
+        e = make_engine()
+        e._chroma_dir = Path("synthetic-storage")
+        e._prepare_chroma_dir = lambda: None
+        client = SimpleNamespace(PersistentClient=unittest.mock.Mock(
+            side_effect=RuntimeError("unable to open database file")))
+        with patch.dict(sys.modules, {"chromadb": client}), patch.object(Path, "exists", return_value=True), patch.object(Path, "unlink") as unlink:
+            with self.assertRaisesRegex(RuntimeError, "unable to open"):
+                e._create_chroma_client()
+            client.PersistentClient.assert_called_once()
+            unlink.assert_not_called()
+
+    def test_old_chunks_keep_parent_body_without_joining_overlaps(self):
+        e = make_engine()
+        e.add(KnowledgeItem(id="legacy", title="old", content=self.body))
+        for row in e.collection.rows.values():
+            row["metadata"].pop("verbatim_body")
+        self.assertGreater(len(e.collection.rows), 1)
+        self.assertEqual(e.get_by_id("legacy_c1")["content"], self.body)
+        self.assertEqual(e.get_all_texts()[0]["text"], self.body)
+        result = e.update("legacy", category="  qa  ")
+        self.assertEqual(result["metadata"]["category"], "qa")
+        self.assertEqual(e.collection.rows["legacy_c1"]["metadata"]["category"], "qa")
+
+    def test_unmarked_legacy_document_still_has_text_fallback(self):
+        self.assertEqual(VectorEngine._stored_content({"content": "", "parent_content": ""}, "legacy"), "legacy")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

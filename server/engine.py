@@ -37,7 +37,7 @@ _CHROMA_RESERVED = {
     "id", "doc_type", "title", "content", "tags", "metadata_json", "created_at",
     "parent_id", "chunk_index", "is_chunk", "parent_content",
     "category", "game", "app", "governance_status", "version",
-    "updated_at", "next_verify_at", "source_quality",
+    "updated_at", "next_verify_at", "source_quality", "verbatim_body",
 }
 
 
@@ -126,18 +126,8 @@ class VectorEngine:
         import chromadb
 
         self._prepare_chroma_dir()
-        try:
-            return chromadb.PersistentClient(path=str(self._chroma_dir))
-        except Exception as exc:
-            msg = str(exc).lower()
-            if "unable to open database file" not in msg:
-                raise
-            logger.warning("ChromaDB 打开失败，尝试清理损坏的 sqlite 后重建: %s", self._chroma_dir)
-            for name in ("chroma.sqlite3", "chroma.sqlite3-wal", "chroma.sqlite3-shm"):
-                stale = self._chroma_dir / name
-                if stale.exists():
-                    stale.unlink()
-            return chromadb.PersistentClient(path=str(self._chroma_dir))
+        # An open error can be caused by permissions or a lock. Never remove DB/WAL files.
+        return chromadb.PersistentClient(path=str(self._chroma_dir))
 
     def _lazy_init(self):
         if self._collection is not None:
@@ -279,6 +269,8 @@ class VectorEngine:
 
     @staticmethod
     def _stored_content(meta: dict, doc_text: str) -> str:
+        if meta.get("verbatim_body") and isinstance(meta.get("parent_content"), str):
+            return meta["parent_content"]
         for key in ("parent_content", "content"):
             stored = meta.get(key)
             if isinstance(stored, str) and stored.strip():
@@ -290,6 +282,14 @@ class VectorEngine:
         item.doc_type = normalize_doc_type(item.doc_type)
         item.governance_status = normalize_governance_status(item.governance_status)
         item.source_quality = infer_source_quality(item.tags, item.source_quality)
+        # Scope must be identical in storage, BM25 and readback, including on PATCH.
+        for key in ("category", "game", "app"):
+            value = getattr(item, key)
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            setattr(item, key, value.strip())
+            if value or key in item.metadata:
+                item.metadata[key] = value.strip()
         item.app = require_ui_control_app(item.doc_type, item.app, item.metadata)
         if item.doc_type == "ui_control":
             item.metadata = normalize_ui_control_metadata(item.metadata)
@@ -326,6 +326,7 @@ class VectorEngine:
             "title": item.title,
             "content": store_parent_content,
             "parent_content": store_parent_content,
+            "verbatim_body": not is_chunk or chunk_index == 0,
             "tags": json.dumps(item.tags, ensure_ascii=False),
             "metadata_json": json.dumps(item.metadata or {}, ensure_ascii=False),
             "created_at": item.created_at or "",
@@ -363,11 +364,18 @@ class VectorEngine:
             source_quality=meta.get("source_quality", "curated") or "curated",
         )
 
+    @staticmethod
+    def _dimension(meta, nested, key):
+        # Nonempty canonical fields win; never match a conflicting legacy scope.
+        value = meta.get(key) or nested.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
     def _parent_fields_from_meta(self, meta: dict) -> dict:
+        nested = self._extract_brain_meta(meta)
         return {
-            "category": meta.get("category", "") or "",
-            "game": meta.get("game", "") or "",
-            "app": meta.get("app", "") or "",
+            "category": self._dimension(meta, nested, "category"),
+            "game": self._dimension(meta, nested, "game"),
+            "app": self._dimension(meta, nested, "app"),
             "governance_status": meta.get("governance_status", "published") or "published",
             "version": int(meta.get("version") or 1),
             "updated_at": meta.get("updated_at", "") or "",
@@ -397,7 +405,8 @@ class VectorEngine:
                        for i, part in enumerate(chunks)] if is_chunked else [item]
             ids = [record.id for record in records]
             texts = [record.get_embedding_text() for record in records]
-            documents = texts if is_chunked else [item.get_bm25_text()]
+            # Embeddings can use a bounded summary; stored lexical chunks must not.
+            documents = [record.content for record in records] if is_chunked else [item.get_bm25_text()]
             metadatas = [self._build_chroma_metadata(
                 record, parent_id=parent_id, chunk_index=i,
                 is_chunk=is_chunked, full_content=full_content,
@@ -483,6 +492,8 @@ class VectorEngine:
                     built["content"] = old.get("content")
                 if old.get("parent_content") is not None:
                     built["parent_content"] = old.get("parent_content")
+                # A metadata-only rewrite cannot certify legacy body provenance.
+                built["verbatim_body"] = bool(old.get("verbatim_body"))
                 built["id"] = hit_id
                 new_metas.append(built)
             self.collection.update(ids=row["ids"], metadatas=new_metas)
@@ -542,8 +553,16 @@ class VectorEngine:
                 raise ValueError("Cannot change between brain_memory and public knowledge types")
             item.next_verify_at = ""
         # Keep canonical dimensions consistent with nested metadata.
+        nested_update = fields.get("metadata") or {}
+        if not isinstance(nested_update, dict):
+            raise ValueError("metadata must be an object")
         for key in ("app", "game", "category"):
-            if key in fields:
+            if key not in fields and key in nested_update:
+                value = nested_update[key]
+                if not isinstance(value, str):
+                    raise ValueError(f"{key} must be a string")
+                setattr(item, key, value.strip())
+            if key in fields or key in nested_update:
                 item.metadata[key] = getattr(item, key)
         item.version = int(item.version or 1) + 1
         item.updated_at = now_str()
@@ -661,7 +680,13 @@ class VectorEngine:
     def _matches_where(meta: dict, where: dict) -> bool:
         if "$and" in where:
             return all(VectorEngine._matches_where(meta, clause) for clause in where["$and"])
-        return all(meta.get(key) == value for key, value in where.items())
+        for key, value in where.items():
+            actual = meta.get(key)
+            if key in ("category", "game", "app") and not actual:
+                actual = VectorEngine._dimension(meta, VectorEngine._extract_brain_meta(meta), key)
+            if actual != value:
+                return False
+        return True
 
     def _bm25_search(self, query: str, where_clause: dict = None) -> list[tuple[str, float]]:
         import jieba
@@ -794,16 +819,10 @@ class VectorEngine:
             filtered = []
             tag_set = {str(t).lower() for t in (tags_any or []) if t}
             for r in rows:
-                if game and (r.get("game") or "") != game:
-                    # 也看 metadata
-                    if (r.get("metadata") or {}).get("game") != game:
-                        continue
-                if app and (r.get("app") or "") != app:
-                    if (r.get("metadata") or {}).get("app") != app:
-                        continue
-                if category and (r.get("category") or "") != category:
-                    if (r.get("metadata") or {}).get("category") != category:
-                        continue
+                nested = r.get("metadata") or {}
+                if any(value and self._dimension(r, nested, key) != value
+                       for key, value in (("game", game), ("app", app), ("category", category))):
+                    continue
                 if tag_set:
                     row_tags = {str(t).lower() for t in (r.get("tags") or [])}
                     if not tag_set.intersection(row_tags):
@@ -942,6 +961,9 @@ class VectorEngine:
             siblings_meta = siblings.get("metadatas") or []
             # Only chunk zero contains the complete document; never treat a later chunk as full content.
             for sm in sorted(siblings_meta, key=lambda m: int(m.get("chunk_index") or 0)):
+                if sm.get("verbatim_body") and isinstance(sm.get("parent_content"), str):
+                    full_content = sm["parent_content"]
+                    break
                 parent_content = sm.get("parent_content") or (sm.get("content") if not sm.get("chunk_index") else None)
                 if isinstance(parent_content, str) and parent_content.strip():
                     full_content = parent_content
@@ -1104,28 +1126,10 @@ class VectorEngine:
         return items
 
     def get_all_texts(self) -> list[dict]:
-        all_docs = self.collection.get()
-        if not all_docs["ids"]:
-            return []
-
-        seen_parents: set[str] = set()
-        results = []
-        documents = all_docs.get("documents") or []
-        for i, hit_id in enumerate(all_docs["ids"]):
-            meta = all_docs["metadatas"][i]
-            parent_id = parent_id_from_meta(meta, hit_id)
-            if parent_id in seen_parents:
-                continue
-            seen_parents.add(parent_id)
-            doc = documents[i] if i < len(documents) else ""
-            results.append({
-                "id": parent_id,
-                "title": meta.get("title", ""),
-                "doc_type": meta.get("doc_type", ""),
-                "tags": meta.get("tags", "[]"),
-                "text": self._stored_content(meta, doc),
-            })
-        return results
+        # Always use the canonical parent or chunk zero, not the first search hit.
+        return [{"id": it["id"], "title": it["title"], "doc_type": it["doc_type"],
+                 "tags": json.dumps(it["tags"], ensure_ascii=False), "text": it["content"]}
+                for it in self._parent_documents()]
 
     def count(self) -> int:
         return self.count_parents()

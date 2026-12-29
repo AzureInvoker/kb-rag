@@ -711,7 +711,7 @@ def KnowledgeItem_from_pydantic(data) -> "KnowledgeItem":
     item = KnowledgeItem(
         title=_clean_text(data.title),
         doc_type=doc_type,
-        content=_clean_text(data.content or ""),
+        content=data.content or "",
         metadata=meta,
         tags=_clean_list(data.tags or []),
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

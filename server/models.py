@@ -56,11 +56,11 @@ class KnowledgeItem:
             self.game = str(meta.get("game") or "").strip()
         if not self.category and meta.get("category"):
             self.category = str(meta.get("category") or "").strip()
-        if self.app and not meta.get("app"):
+        if self.app:
             meta["app"] = self.app
-        if self.game and not meta.get("game"):
+        if self.game:
             meta["game"] = self.game
-        if self.category and not meta.get("category"):
+        if self.category:
             meta["category"] = self.category
         if self.doc_type == "ui_control":
             meta = normalize_ui_control_metadata(meta)

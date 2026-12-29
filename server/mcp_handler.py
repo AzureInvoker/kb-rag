@@ -59,7 +59,10 @@ def _make_item(args: dict) -> KnowledgeItem:
     doc_type = normalize_doc_type(_clean_text(args.get("doc_type", "doc")) or "doc")
     if doc_type == "brain_memory":
         raise ValueError("Use mb_remember to write brain_memory")
-    content = _clean_text(args.get("content", ""))
+    # Only labels are normalized; whitespace and literal escapes in Markdown are data.
+    content = args.get("content", "")
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
 
     raw_meta = args.get("metadata", {})
     if isinstance(raw_meta, str):
@@ -788,7 +791,7 @@ def _handle_tool(name: str, args: dict, engine, lightrag_engine, mem_engine=None
                 summary += f"- `{it.id}` — {it.title}\n"
             if len(added) > 10:
                 summary += f"  ... 还有 {len(added) - 10} 条\n"
-        return {"content": [{"type": "text", "text": summary}]}
+        return {"content": [{"type": "text", "text": summary + graph_warning(graph_sync)}]}
 
     # ── kb_update ──
     elif name == "kb_update":

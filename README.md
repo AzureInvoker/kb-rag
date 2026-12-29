@@ -136,3 +136,11 @@ lightrag.embed_model: "BAAI/bge-small-zh-v1.5"
 - Storage replacement encodes all chunks before writing and uses one batched
   upsert with best-effort rollback; keep backups because Chroma does not expose
   a cross-operation/multi-store transaction to this application.
+
+## Markdown fidelity and existing records
+
+REST and MCP single and batch creation preserve the original body, including Markdown indentation, CRLF, literal backslashes and trailing spaces. Labels and tags are still normalized. Read back the parent via `GET /api/v1/items/{id}` or `kb_get` for the original body; a search hit summary is an excerpt, not a backup.
+
+**Existing records are not automatically repaired.** Many different documents yield the same flattened text, so never infer line breaks. Take an export and a storage snapshot before a repair. Match the original Markdown by both logical ID and local path; set aside duplicates, missing sources and differing business text. Review a diff against the authoritative source (including any sync-only ID line). On a disposable restore, PATCH the approved body **by existing ID**, then GET and compare exact text, including line endings/indentation. Check scoped retrieval before rolling out. No bulk repair or new review date is implied by this change.
+
+Legacy category/game/app fields found only in nested metadata are now visible in item details, list filters and BM25 matching. A nonempty top-level field wins conflicts. Chroma vector filtering still uses indexed top-level fields: validate and backfill those fields on a copy before expecting full legacy vector recall. Explicit top-level updates win over conflicting nested fields.

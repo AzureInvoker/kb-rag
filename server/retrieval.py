@@ -21,8 +21,8 @@ def reciprocal_rank_fusion(rank_lists: list[list[str]], k: int = RRF_K_DEFAULT) 
 
 def split_content(content: str, chunk_size: int = 500, overlap: int = 80) -> list[str]:
     """Split content into overlapping character-based chunks (Chinese-friendly)."""
-    text = (content or "").strip()
-    if not text:
+    text = content or ""
+    if not text.strip():
         return []
     if len(text) <= chunk_size:
         return [text]
@@ -31,8 +31,8 @@ def split_content(content: str, chunk_size: int = 500, overlap: int = 80) -> lis
     start = 0
     while start < len(text):
         end = start + chunk_size
-        piece = text[start:end].strip()
-        if piece:
+        piece = text[start:end]
+        if piece.strip():
             chunks.append(piece)
         if end >= len(text):
             break
